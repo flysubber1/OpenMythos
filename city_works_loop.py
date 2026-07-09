@@ -19,15 +19,14 @@ def mock_tokenizer(model_id):
     mock.decode.side_effect = decode
     return mock
 
-# Create fake modules
-transformers = types.ModuleType("transformers")
-tokenizers = types.ModuleType("tokenizers")
-
-# Inject mock AutoTokenizer
-import transformers
-transformers.AutoTokenizer = MagicMock(side_effect=lambda model_id: mock_tokenizer(model_id))
-sys.modules["transformers"] = transformers
-sys.modules["tokenizers"] = tokenizers
+# Create fake modules and register them before anything imports the real ones
+fake_transformers = types.ModuleType("transformers")
+fake_transformers.AutoTokenizer = MagicMock()
+# MythosTokenizer calls AutoTokenizer.from_pretrained(model_id), not AutoTokenizer(model_id)
+fake_transformers.AutoTokenizer.from_pretrained = MagicMock(side_effect=mock_tokenizer)
+fake_tokenizers = types.ModuleType("tokenizers")
+sys.modules["transformers"] = fake_transformers
+sys.modules["tokenizers"] = fake_tokenizers
 
 # ---------------------------------------------------------------------------
 # Real Implementation
@@ -38,7 +37,7 @@ import os
 import datetime
 import re
 from pathlib import Path
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 from open_mythos.main import OpenMythos, MythosConfig
 from open_mythos.tokenizer import MythosTokenizer
 
@@ -83,6 +82,10 @@ class LearningLedger:
 
     def append_entry(self, task_name: str, attempt: int, prompt: str, outcome: str, lesson: str, refined_prompt: str):
         """Append a new entry to the ledger."""
+        # Keep every field single-line so get_last_lesson's line-based regex can read it back
+        prompt = " ".join(prompt.split())
+        lesson = " ".join(lesson.split())
+        refined_prompt = " ".join(refined_prompt.split())
         date_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         entry = (
             f"## {date_str} | {task_name}\n"
@@ -106,7 +109,7 @@ class TaskExecutor:
         self.tokenizer = tokenizer
         self.base_prompt = base_prompt
 
-    def run(self, refined_prompt: Optional[str] = None) -> (str, str):
+    def run(self, refined_prompt: Optional[str] = None) -> Tuple[str, str]:
         prompt = refined_prompt if refined_prompt else self.base_prompt
 
         # Tokenize input
@@ -125,7 +128,7 @@ class Judge:
         self.model = model
         self.tokenizer = tokenizer
 
-    def evaluate(self, task_name: str, prompt: str, response: str) -> (str, str, str):
+    def evaluate(self, task_name: str, prompt: str, response: str) -> Tuple[str, str, str]:
         """
         Evaluates the response using the model itself.
         """
@@ -244,7 +247,7 @@ if __name__ == "__main__":
     model = OpenMythos(cfg)
     tokenizer = MythosTokenizer()
 
-    ledger_path = Path("OpenMythos/.claude/learning/ledger.md")
+    ledger_path = Path(__file__).resolve().parent / ".claude" / "learning" / "ledger.md"
     ledger = LearningLedger(ledger_path)
 
     # 2. Define Task
