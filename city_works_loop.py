@@ -1,45 +1,141 @@
-import sys
-from unittest.mock import MagicMock
-
-# ---------------------------------------------------------------------------
-# Mocking transformers/tokenizers to bypass version conflicts in this environment
-# ---------------------------------------------------------------------------
-import types
-
-def mock_tokenizer(model_id):
-    mock = MagicMock()
-    # Simulate a small vocab
-    mock.vocab_size = 1000
-    # encode/decode with dummy logic
-    def encode(text, add_special_tokens=False):
-        return [ord(c) % 1000 for c in text]
-    def decode(ids, skip_special_tokens=True):
-        return "".join([chr(i) for i in ids])
-    mock.encode.side_effect = encode
-    mock.decode.side_effect = decode
-    return mock
-
-# Create fake modules and register them before anything imports the real ones
-fake_transformers = types.ModuleType("transformers")
-fake_transformers.AutoTokenizer = MagicMock()
-# MythosTokenizer calls AutoTokenizer.from_pretrained(model_id), not AutoTokenizer(model_id)
-fake_transformers.AutoTokenizer.from_pretrained = MagicMock(side_effect=mock_tokenizer)
-fake_tokenizers = types.ModuleType("tokenizers")
-sys.modules["transformers"] = fake_transformers
-sys.modules["tokenizers"] = fake_tokenizers
-
-# ---------------------------------------------------------------------------
-# Real Implementation
-# ---------------------------------------------------------------------------
-
-import torch
-import os
 import datetime
+import json
+import os
 import re
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
-from typing import List, Optional, Dict, Any, Tuple
-from open_mythos.main import OpenMythos, MythosConfig
-from open_mythos.tokenizer import MythosTokenizer
+from typing import Any, Dict, Optional, Tuple
+
+# ---------------------------------------------------------------------------
+# Completion Backends
+#
+# The loop talks to a single `complete(prompt) -> str` seam so the same
+# executor/judge/ledger machinery runs against either:
+#   - OmniRouteBackend: a real model via the local OmniRoute gateway
+#   - LocalMythosBackend: the untrained OpenMythos model (mechanics demo only)
+# Selected via CITY_WORKS_BACKEND=omniroute|local (default: omniroute).
+# ---------------------------------------------------------------------------
+
+
+class OmniRouteBackend:
+    """OpenAI-compatible chat completions via the OmniRoute gateway."""
+
+    def __init__(self, base_url: Optional[str] = None, model: Optional[str] = None):
+        self.base_url = (
+            base_url or os.environ.get("CITY_WORKS_OMNIROUTE_URL", "http://localhost:20128")
+        ).rstrip("/")
+        self.model = model or os.environ.get("CITY_WORKS_MODEL", "auto/chat")
+
+    def complete(self, prompt: str, max_tokens: int = 1024) -> str:
+        payload = json.dumps(
+            {
+                "model": self.model,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": max_tokens,
+                "stream": False,
+            }
+        ).encode()
+        request = urllib.request.Request(
+            f"{self.base_url}/v1/chat/completions",
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                # OmniRoute 503s the default Python-urllib User-Agent
+                "User-Agent": "city-works-loop/1.0",
+            },
+        )
+        data = None
+        last_error: Optional[Exception] = None
+        for attempt in range(3):
+            if attempt:
+                time.sleep(2 * attempt)
+            try:
+                with urllib.request.urlopen(request, timeout=180) as response:
+                    data = json.loads(response.read())
+                break
+            except urllib.error.URLError as e:
+                # Covers connection failures and HTTP errors (503 etc.) alike;
+                # the gateway's transient provider hiccups deserve a second chance
+                last_error = e
+        if data is None:
+            raise RuntimeError(
+                f"OmniRoute unreachable at {self.base_url} ({last_error}). "
+                "Start the gateway or set CITY_WORKS_BACKEND=local."
+            ) from last_error
+        try:
+            content = data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as e:
+            raise RuntimeError(f"Unexpected OmniRoute response: {json.dumps(data)[:500]}") from e
+        return (content or "").strip()
+
+
+class LocalMythosBackend:
+    """The untrained OpenMythos model. Output is noise; only the loop mechanics matter."""
+
+    def __init__(self):
+        # Mock transformers/tokenizers before open_mythos imports them, to bypass
+        # version conflicts in this environment. Kept inside the constructor so the
+        # omniroute path never pays the torch import cost.
+        import sys
+        import types
+        from unittest.mock import MagicMock
+
+        def mock_tokenizer(model_id):
+            mock = MagicMock()
+            mock.vocab_size = 1000
+            mock.encode.side_effect = lambda text, add_special_tokens=False: [
+                ord(c) % 1000 for c in text
+            ]
+            mock.decode.side_effect = lambda ids, skip_special_tokens=True: "".join(
+                chr(i) for i in ids
+            )
+            return mock
+
+        fake_transformers = types.ModuleType("transformers")
+        fake_transformers.AutoTokenizer = MagicMock()
+        # MythosTokenizer calls AutoTokenizer.from_pretrained(model_id), not AutoTokenizer(model_id)
+        fake_transformers.AutoTokenizer.from_pretrained = MagicMock(side_effect=mock_tokenizer)
+        sys.modules.setdefault("transformers", fake_transformers)
+        sys.modules.setdefault("tokenizers", types.ModuleType("tokenizers"))
+
+        import torch
+
+        from open_mythos.main import MythosConfig, OpenMythos
+        from open_mythos.tokenizer import MythosTokenizer
+
+        self._torch = torch
+        cfg = MythosConfig(
+            vocab_size=1000,
+            dim=256,
+            n_heads=8,
+            max_loop_iters=4,
+            prelude_layers=1,
+            coda_layers=1,
+        )
+        self.model = OpenMythos(cfg)
+        self.tokenizer = MythosTokenizer()
+
+    def complete(self, prompt: str, max_tokens: int = 1024) -> str:
+        torch = self._torch
+        ids = torch.tensor(
+            [self.tokenizer.encode(prompt)],
+            device=self.model.embed.weight.device,
+            dtype=torch.long,
+        )
+        with torch.no_grad():
+            out_ids = self.model.generate(ids, max_new_tokens=min(max_tokens, 128), n_loops=4)
+        return self.tokenizer.decode(out_ids[0].tolist())
+
+
+def make_backend(name: str):
+    if name == "omniroute":
+        return OmniRouteBackend()
+    if name == "local":
+        return LocalMythosBackend()
+    raise ValueError(f"unknown backend '{name}' (expected 'omniroute' or 'local')")
+
 
 # ---------------------------------------------------------------------------
 # Learning Ledger Manager
@@ -66,7 +162,8 @@ class LearningLedger:
 
         def extract(key):
             m = re.search(rf"- \*\*{key}\*\*:\s*(.*)", block)
-            return m.group(1).strip() if m else None
+            # Prompts are stored backtick-wrapped; strip so they don't leak into reuse
+            return m.group(1).strip().strip("`") if m else None
 
         outcome = extract("Outcome")
         if outcome not in ["FAIL", "PARTIAL", "PASS"]:
@@ -104,34 +201,22 @@ class LearningLedger:
 # ---------------------------------------------------------------------------
 
 class TaskExecutor:
-    def __init__(self, model: OpenMythos, tokenizer: MythosTokenizer, base_prompt: str):
-        self.model = model
-        self.tokenizer = tokenizer
+    def __init__(self, backend, base_prompt: str):
+        self.backend = backend
         self.base_prompt = base_prompt
 
     def run(self, refined_prompt: Optional[str] = None) -> Tuple[str, str]:
         prompt = refined_prompt if refined_prompt else self.base_prompt
-
-        # Tokenize input
-        ids = torch.tensor([self.tokenizer.encode(prompt)], device=self.model.embed.weight.device, dtype=torch.long)
-        print(f"DEBUG: prompt='{prompt}', ids_shape={ids.shape}, ids_len={ids.shape[1]}")
-
-        # Generate
-        with torch.no_grad():
-            out_ids = self.model.generate(ids, max_new_tokens=128, n_loops=4)
-
-        response = self.tokenizer.decode(out_ids[0].tolist())
+        # Room for a full deliverable; truncation guarantees a PARTIAL verdict
+        response = self.backend.complete(prompt, max_tokens=4096)
         return prompt, response
 
 class Judge:
-    def __init__(self, model: OpenMythos, tokenizer: MythosTokenizer):
-        self.model = model
-        self.tokenizer = tokenizer
+    def __init__(self, backend):
+        self.backend = backend
 
     def evaluate(self, task_name: str, prompt: str, response: str) -> Tuple[str, str, str]:
-        """
-        Evaluates the response using the model itself.
-        """
+        """Evaluates the response using the backend model."""
         judge_prompt = (
             f"Task: {task_name}\n"
             f"Response: {response}\n\n"
@@ -142,17 +227,11 @@ class Judge:
             "FAIL | [reason]"
         )
 
-        # Tokenize input
-        ids = torch.tensor([self.tokenizer.encode(judge_prompt)], device=self.model.embed.weight.device, dtype=torch.long)
+        # Generous budget: reasoning models spend tokens thinking before the verdict line
+        verdict = self.backend.complete(judge_prompt, max_tokens=2000)
 
-        # Generate
-        with torch.no_grad():
-            out_ids = self.model.generate(ids, max_new_tokens=50)
-
-        verdict = self.tokenizer.decode(out_ids[0].tolist())
-
-        # Parsing: "PASS | reason"
-        match = re.match(r"(PASS|PARTIAL|FAIL)\s*\|\s*(.*)", verdict.strip(), re.IGNORECASE)
+        # Search line-wise: real models sometimes preface the verdict with prose
+        match = re.search(r"^(PASS|PARTIAL|FAIL)\s*\|\s*(.*)$", verdict.strip(), re.IGNORECASE | re.MULTILINE)
         if match:
             outcome = match.group(1).upper()
             reason = match.group(2).strip()
@@ -173,14 +252,12 @@ class Judge:
 # ---------------------------------------------------------------------------
 
 class AutonomousLoop:
-    def __init__(self, model: OpenMythos, tokenizer: MythosTokenizer, ledger: LearningLedger, task_name: str, base_prompt: str):
-        self.model = model
-        self.tokenizer = tokenizer
+    def __init__(self, backend, ledger: LearningLedger, task_name: str, base_prompt: str):
         self.ledger = ledger
         self.task_name = task_name
         self.base_prompt = base_prompt
-        self.executor = TaskExecutor(model, tokenizer, base_prompt)
-        self.judge = Judge(model, tokenizer)
+        self.executor = TaskExecutor(backend, base_prompt)
+        self.judge = Judge(backend)
 
     def run(self, max_iterations: int = 3):
         print(f"🚀 Starting Autonomous Loop for: {self.task_name}")
@@ -235,17 +312,9 @@ class AutonomousLoop:
 
 if __name__ == "__main__":
     # 1. Setup
-    # Using small config for fast local execution
-    cfg = MythosConfig(
-        vocab_size=1000,
-        dim=256,
-        n_heads=8,
-        max_loop_iters=4,
-        prelude_layers=1,
-        coda_layers=1
-    )
-    model = OpenMythos(cfg)
-    tokenizer = MythosTokenizer()
+    backend_name = os.environ.get("CITY_WORKS_BACKEND", "omniroute")
+    print(f"🔌 Backend: {backend_name}")
+    backend = make_backend(backend_name)
 
     ledger_path = Path(__file__).resolve().parent / ".claude" / "learning" / "ledger.md"
     ledger = LearningLedger(ledger_path)
@@ -255,5 +324,5 @@ if __name__ == "__main__":
     base_prompt = "Generate a detailed maintenance schedule for a municipal water treatment plant."
 
     # 3. Run Loop
-    loop = AutonomousLoop(model, tokenizer, ledger, task_name, base_prompt)
+    loop = AutonomousLoop(backend, ledger, task_name, base_prompt)
     loop.run(max_iterations=3)
